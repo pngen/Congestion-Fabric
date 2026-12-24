@@ -24,8 +24,15 @@ struct Measurement {
   bool is_physical() const noexcept {
     return provenance == MeasurementProvenance::MEASURED;
   }
+  // Only a balance (deficit, backlog growth) can be negative; a load, a latency,
+  // a depth or a rate cannot.
   bool valid() const noexcept {
-    return std::isfinite(value) && !std::isinf(value) && confidence >= 0.0 &&
+    if (!measurement_kind_valid(static_cast<std::uint8_t>(kind)) ||
+        !provenance_valid(static_cast<std::uint8_t>(provenance)))
+      return false;
+    const bool signed_kind = kind == MeasurementKind::SERVICE_DEFICIT ||
+                             kind == MeasurementKind::BACKLOG_GROWTH_RATE;
+    return std::isfinite(value) && (signed_kind || value >= 0.0) && confidence >= 0.0 &&
            confidence <= 1.0;
   }
 };
@@ -38,8 +45,13 @@ class MeasurementSet {
     auto& m = latest_by_kind_[static_cast<size_t>(k)];
     return m.kind == k ? &m : nullptr;
   }
+  void drop(MeasurementKind k) { latest_by_kind_[static_cast<size_t>(k)] = Measurement{}; }
   void clear() { latest_by_kind_ = {}; }
-  std::size_t size() const { return latest_by_kind_.size(); }
+  std::size_t size() const {
+    std::size_t n = 0;
+    for (const Measurement& m : latest_by_kind_) n += m.kind != MeasurementKind::UNKNOWN ? 1u : 0u;
+    return n;
+  }
 
  private:
   std::array<Measurement, static_cast<size_t>(MeasurementKind::UNKNOWN) + 1> latest_by_kind_{};

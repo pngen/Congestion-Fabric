@@ -6,6 +6,8 @@
 // LOOPBACK TCP, not physical NIC congestion. Multi-GPU collectives are labeled
 // SYNTHETIC (unavailable on a single RTX 5090).
 #include "congestion_fabric/engine.hpp"
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -40,7 +42,7 @@ double host_memory_proof(CongestionFabric& eng, CongestionDomainId& dom, std::ui
   std::uint64_t completed = N;
   double bps = static_cast<double>(completed) / dt;
   // Parity check
-  bool parity = (dst[0] == 'a') && (dst[N - 1] == 'a');
+  bool parity = dst == src;
   chk(parity, "host memory parity");
   CapacityProfile cap;
   cap.set_theoretical(Rate(bps, BandwidthKind::THEORETICAL, MeasurementProvenance::MEASURED));
@@ -75,11 +77,10 @@ double storage_proof(CongestionFabric& eng, CongestionDomainId& dom, std::uint64
   {
     std::ifstream f(path, std::ios::binary);
     chk(bool(f), "storage open read");
-    char c = 0;
-    std::uint64_t t0ms = static_cast<std::uint64_t>(now_s() * 1000);
-    while (f.get(c)) ++readback;   // note: reads are a real completed-byte account
-    (void)t0ms;
-    chk(readback == written || readback == 0, "storage readback parity");
+    std::vector<char> back(static_cast<std::size_t>(N));
+    f.read(back.data(), static_cast<std::streamsize>(back.size()));
+    readback = static_cast<std::uint64_t>(f.gcount());   // reads are a real completed-byte account
+    chk(written == N && readback == written && back == buf, "storage readback parity");
   }
   // Effective bandwidth from completed write bytes / measured elapsed time.
   // This is process-level storage traffic evidence, not device queue-depth telemetry.
@@ -108,7 +109,7 @@ double loopback_tcp_proof(CongestionFabric& eng, CongestionDomainId& dom, std::u
   std::uint16_t port = ntohs(addr.sin_port);
   const std::uint64_t total = 8u * 1024 * 1024;
   std::uint64_t completed = 0;
-  bool parity = true;
+  std::atomic<bool> parity{true};
   std::thread sender([&]() {
     SOCKET cs = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     sockaddr_in ca{}; ca.sin_family = AF_INET; ca.sin_addr.s_addr = htonl(INADDR_LOOPBACK); ca.sin_port = htons(port);
@@ -131,7 +132,8 @@ double loopback_tcp_proof(CongestionFabric& eng, CongestionDomainId& dom, std::u
       int r = ::recv(as, block.data(), static_cast<int>(block.size()), 0);
       if (r <= 0) { parity = false; break; }
       bytesRead += static_cast<std::uint64_t>(r);
-      if (block[0] != 'q') parity = false;
+      for (int i = 0; i < r; ++i)
+        if (block[static_cast<std::size_t>(i)] != 'q') parity = false;
     }
     ::closesocket(as);
   });

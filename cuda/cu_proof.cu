@@ -5,6 +5,7 @@
 // labeled DERIVED. This is NOT a claim of full PCIe-link diagnostics.
 #include "congestion_fabric/engine.hpp"
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -21,14 +22,6 @@ static double now_s() {
   using namespace std::chrono;
   return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
 }
-
-struct DeviceReset {
-  cudaError_t* err;
-  ~DeviceReset() {
-    cudaError_t e = cudaDeviceReset();  // returns device memory to baseline
-    if (err) *err = e;
-  }
-};
 
 int main() {
   int dev = 0;
@@ -59,7 +52,7 @@ int main() {
     double dt = now_s() - t0;
     std::uint64_t completed = N * 2;  // H2D + D2H accounted as completed bytes
     double bps = dt > 0 ? static_cast<double>(completed) / dt : 0.0;
-    bool parity = (hdst[0] == 'x') && (hdst[N - 1] == 'x');
+    bool parity = hdst == hsrc;
     chk(parity, "CPU parity after host<->device transfer");
     std::printf("CUDA_A_BASELINE: completed=%llu bytes in %.6f s -> %.3f MB/s (MEASURED)\n",
                 (unsigned long long)completed, dt, bps / (1024.0 * 1024.0));
@@ -103,20 +96,23 @@ int main() {
     cudaStream_t streams[streams_count];
     char* dbufs[streams_count];
     for (int i = 0; i < streams_count; ++i) {
-      cudaStreamCreate(&streams[i]);
-      cudaMalloc(&dbufs[i], N / streams_count);
+      e = cudaStreamCreate(&streams[i]); chk(e == cudaSuccess, cuda_err(e));
+      e = cudaMalloc(&dbufs[i], N / streams_count); chk(e == cudaSuccess, cuda_err(e));
     }
+    std::fill(hdst.begin(), hdst.end(), '\0');
     const std::size_t chunk = N / streams_count;
     std::uint64_t total = 0;
     double t0 = now_s();
     for (int i = 0; i < streams_count; ++i) {
-      cudaMemcpyAsync(dbufs[i], hsrc.data() + i * chunk, chunk, cudaMemcpyHostToDevice, streams[i]);
-      cudaMemcpyAsync(hdst.data() + i * chunk, dbufs[i], chunk, cudaMemcpyDeviceToHost, streams[i]);
+      e = cudaMemcpyAsync(dbufs[i], hsrc.data() + i * chunk, chunk, cudaMemcpyHostToDevice, streams[i]);
+      chk(e == cudaSuccess, cuda_err(e));
+      e = cudaMemcpyAsync(hdst.data() + i * chunk, dbufs[i], chunk, cudaMemcpyDeviceToHost, streams[i]);
+      chk(e == cudaSuccess, cuda_err(e));
       total += chunk * 2;
     }
-    cudaDeviceSynchronize();
+    e = cudaDeviceSynchronize(); chk(e == cudaSuccess, cuda_err(e));
     double dt = now_s() - t0;
-    chk(cudaGetLastError() == cudaSuccess, "concurrent transfers no error");
+    chk(hdst == hsrc, "CPU parity after concurrent transfers");
     std::uint64_t completed = total;
     double bps = dt > 0 ? static_cast<double>(completed) / dt : 0.0;
     std::printf("CUDA_B_CONCURRENT: completed=%llu bytes %.6f s -> %.3f MB/s (measured)\n",
@@ -201,13 +197,16 @@ int main() {
     const Flow* f = eng.flow(fl.id);
     chk(f && f->state == FlowState::STALE, "no completion invented; flow STALE");
     chk(!f || f->completed_bytes.value() != 1000, "stale worker flow does not claim completion");
+    Measurement mo; mo.kind = MeasurementKind::OFFERED_BYTES_PER_SEC;
+    mo.value = 50e6; mo.provenance = MeasurementProvenance::DERIVED;
+    chk(eng.publish_measurement(dom.id, mo), "load published after the death");
     eng.recover_dynamic_evidence();
-    chk(true, "recovery revalidates dynamic evidence");
+    chk(eng.assess_congestion(dom.id).state == CongestionState::REVALIDATION_REQUIRED,
+        "recovery revalidates dynamic evidence");
     std::printf("CUDA_E_DEATH: no invented completion; state conservative after fence\n");
   }
 
-  DeviceReset reset;
-  reset.err = &e;
+  e = cudaDeviceReset();  // returns device memory to baseline
   chk(e == cudaSuccess, cuda_err(e));
   std::printf("cu_proof: %s (%d failures)\n", g_fails == 0 ? "OK" : "FAIL", g_fails);
   return g_fails == 0 ? 0 : 1;

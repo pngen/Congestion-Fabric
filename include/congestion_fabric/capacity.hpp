@@ -6,6 +6,7 @@
 // as a different kind.
 #include "congestion_fabric/enums.hpp"
 #include "congestion_fabric/types.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -76,6 +77,16 @@ class CapacityProfile {
     return bound;
   }
 
+  // The layer that sets the effective capacity; nullptr when no layer is known.
+  const Rate* binding() const {
+    const Rate* tightest = nullptr;
+    for (const Rate* r : {&theoretical_, &configured_, &measured_service_}) {
+      if (r->kind == BandwidthKind::UNKNOWN || !r->is_finite_nonneg()) continue;
+      if (tightest == nullptr || r->bytes_per_second < tightest->bytes_per_second) tightest = r;
+    }
+    return tightest;
+  }
+
   // Residual capacity below the effective capacity given the current admitted
   // + active offered load. Never negative.
   std::optional<double> residual(double offered_load_bps) const {
@@ -98,8 +109,8 @@ class CapacityProfile {
   // Whether the profile is internally valid (no NaN/Inf/negative rates).
   bool valid() const {
     auto check = [](const Rate& r) {
-      if (r.kind == BandwidthKind::UNKNOWN) return true;
-      return r.is_finite_nonneg();
+      return bandwidth_kind_valid(static_cast<std::uint8_t>(r.kind)) &&
+             provenance_valid(static_cast<std::uint8_t>(r.provenance)) && r.is_finite_nonneg();
     };
     return check(theoretical_) && check(configured_) && check(measured_service_) &&
            check(reserved_) && reservation_is_consistent();

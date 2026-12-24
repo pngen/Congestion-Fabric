@@ -20,14 +20,15 @@ struct FairnessConfig {
   CongestionPolicyGeneration policy_generation;
 
   bool valid() const noexcept {
-    return std::isfinite(weight) && weight > 0.0 &&
+    return fairness_model_valid(static_cast<std::uint8_t>(model)) &&
+           std::isfinite(weight) && weight > 0.0 &&
            std::isfinite(minimum_guarantee_bps) && minimum_guarantee_bps >= 0.0 &&
            std::isfinite(cap_bps) && cap_bps >= 0.0;
   }
   // A stale policy generation must not drive current throttling decisions.
   bool is_current(const CongestionPolicyGeneration& current) const noexcept {
-    return !policy_generation.is_valid() || current.is_valid() &&
-           current.value() >= policy_generation.value();
+    return !policy_generation.is_valid() ||
+           (current.is_valid() && current.value() >= policy_generation.value());
   }
 };
 

@@ -15,6 +15,7 @@
 #include "congestion_fabric/types.hpp"
 #include <array>
 #include <cstdint>
+#include <vector>
 
 namespace congfabric {
 
@@ -67,6 +68,10 @@ struct CongestionDomain {
   RecoveryGeneration recovery_generation;
   FairnessConfig default_fairness;
   TokenBucket shaping;
+  // The restrictive intent that bounds admission now; NO_ACTION when none does.
+  // shaping_until_ms == 0 means until it is replaced or lifted.
+  ActionIntent shaping_intent{ActionIntent::NO_ACTION};
+  std::uint64_t shaping_until_ms{0};
   std::vector<EntityRef<Flow>> flows;
   detail::ClassAggregate<TrafficClass, static_cast<std::size_t>(TrafficClass::UNKNOWN) + 1>
       class_bytes;
@@ -83,6 +88,13 @@ struct CongestionDomain {
   // invalidate worker-owned live evidence on worker death. Invalid == unowned.
   WorkerId offered_owner;
   WorkerBootId offered_owner_boot;
+  // Publisher of the current measurement of each kind, so that all evidence of
+  // a dead worker can be withdrawn.
+  struct Publisher {
+    WorkerId worker;
+    WorkerBootId boot;
+  };
+  std::array<Publisher, static_cast<std::size_t>(MeasurementKind::UNKNOWN) + 1> publishers{};
   double admitted_bps{0.0};
   MeasurementProvenance admitted_provenance{MeasurementProvenance::UNKNOWN};
   double serviced_bps{0.0};

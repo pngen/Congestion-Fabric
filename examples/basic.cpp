@@ -8,6 +8,12 @@
 
 using namespace congfabric;
 
+// Every scenario states what it must show; the exit code tells whether it did.
+static int failures = 0;
+static void expect(bool shown, const char* what) {
+  if (!shown) { std::printf("UNEXPECTED: %s\n", what); ++failures; }
+}
+
 static CongestionFabric make_engine(CongestionDomainId& dom, double capacity = 100e6) {
   CongestionFabric eng;
   CapacityProfile cap;
@@ -48,9 +54,11 @@ int main() {
     publish(eng, dom, 90e6, 90e6);  // high but satisfied
     auto a = eng.recompute_domain(dom);
     std::printf("HEALTHY_HIGH_UTIL: offered=90%% serviced=90%% -> state=%d (healthy if no queue)\n", (int)a.state);
+    expect(a.state == CongestionState::BUSY, "served high load is busy, not congested");
     publish(eng, dom, 140e6, 50e6); // offered exceeds capacity, backlog grows
     auto a2 = eng.recompute_domain(dom);
     std::printf("REAL_CONGESTION: offered=140%% serviced=50%% -> state=%d\n", (int)a2.state);
+    expect(a2.state == CongestionState::SATURATED, "offered load above capacity saturates");
     (void)f;
   }
   // --- competing flows, fairness, backpressure ---
@@ -69,6 +77,8 @@ int main() {
     std::printf("COMPETING_FLOWS: state=%d fair_share=%zu backpressure=%d dominant=%llu\n",
                 (int)a.state, fair.shares.size(), (int)bp.intent,
                 (unsigned long long)snap.dominant_contributor.value());
+    expect(fair.shares.size() == 2 && intent_is_restrictive(bp.intent) && snap.dominant_contributor.is_valid(),
+           "competing flows share the domain under backpressure");
   }
   // --- cancellation: closes accounting exactly ---
   {
@@ -78,6 +88,7 @@ int main() {
     eng.flow_progress(fl, WorkerBootId(1), 400);
     eng.flow_cancel(fl, WorkerBootId(1), 600);
     const Flow* f = eng.flow(fl.id);
+    expect(f && f->completed_bytes.value() == 400 && f->cancelled_bytes.value() == 600, "cancel settles every byte");
     if (f) std::printf("CANCEL: completed=%llu cancelled=%llu admitted=%llu state=%d\n",
                        (unsigned long long)f->completed_bytes.value(),
                        (unsigned long long)f->cancelled_bytes.value(),
@@ -97,6 +108,7 @@ int main() {
     auto invalidDom = eng.create_domain(DomainKind::NETWORK_PATH, cap2);
     std::printf("CAPACITY_SHRINK: state_on_initial=%d, reservation-exceeding-capacity valid=%d\n",
                 (int)a.state, invalidDom.id.is_valid() ? 1 : 0);
+    expect(!invalidDom.id.is_valid(), "a reservation above capacity is refused");
     (void)fl;
   }
   // --- worker death stale evidence ---
@@ -110,15 +122,19 @@ int main() {
     bool staleRejected = !eng.flow_progress(fl, WorkerBootId(1), 100);
     std::printf("WORKER_DEATH: fenced=%d flow_state=%d stale_progress_rejected=%d\n",
                 fenced ? 1 : 0, f ? (int)f->state : -1, staleRejected ? 1 : 0);
+    expect(fenced && f && f->state == FlowState::STALE && staleRejected, "a dead worker's flow is stale");
   }
   // --- persistence / recovery ---
   {
     CongestionDomainId dom;
     CongestionFabric eng = make_engine(dom, 100e6);
     addFlow(eng, dom, WorkerId(1), WorkerBootId(1), TrafficClass::MODEL_LOAD, 2000);
-    if (eng.save("example_state.bin")) {
+    const bool saved = eng.save("example_state.bin");
+    expect(saved, "the state is saved");
+    if (saved) {
       CongestionFabric eng2;
       bool loaded = eng2.load("example_state.bin");
+      expect(loaded, "the state is loaded");
       eng2.recover_dynamic_evidence();
       std::printf("PERSISTENCE: saved+loaded=%d; dynamic evidence revalidated after recovery\n", loaded ? 1 : 0);
     }
@@ -138,5 +154,5 @@ int main() {
     std::printf("SYNTHETIC_COLLECTIVE: state=%d (synthetic; no physical multi-GPU)\n", (int)a.state);
   }
   std::printf("example done\n");
-  return 0;
+  return failures == 0 ? 0 : 1;
 }

@@ -65,12 +65,13 @@ static void dump(const CongestionFabric& eng, bool demo) {
 int main(int argc, char** argv) {
   std::string state;
   for (int i = 1; i < argc; ++i) {
-    if (!std::strcmp(argv[i], "--state") && i + 1 < argc) state = argv[++i];
+    if (!std::strcmp(argv[i], "--state") && i + 1 < argc && argv[i + 1][0] != '\0') state = argv[++i];
+    else { std::fprintf(stderr, "usage: cfcli [--state FILE]\n"); return 2; }
   }
   if (state.empty()) {
     CongestionFabric eng;
     CapacityProfile cap;
-    cap.set_theoretical(Rate(100e6, BandwidthKind::THEORETICAL, MeasurementProvenance::MEASURED));
+    cap.set_theoretical(Rate(100e6, BandwidthKind::THEORETICAL, MeasurementProvenance::SYNTHETIC));
     cap.set_configured(Rate(100e6, BandwidthKind::CONFIGURED, MeasurementProvenance::REPORTED));
     auto dom = eng.create_domain(DomainKind::GPU_HOST_TRANSFER, cap);
     eng.register_worker(WorkerId(1), WorkerBootId(1));
@@ -81,10 +82,10 @@ int main(int argc, char** argv) {
     o.domain = dom; o.traffic_class = TrafficClass::BULK_TRANSFER; o.submitted_bytes = 50u << 20;
     auto fl = eng.declare_flow(o); eng.admit_flow(fl); eng.start_flow(fl, WorkerBootId(1));
     Measurement mo; mo.kind = MeasurementKind::OFFERED_BYTES_PER_SEC; mo.value = 130e6;
-    mo.provenance = MeasurementProvenance::REPORTED;
+    mo.provenance = MeasurementProvenance::SYNTHETIC;
     eng.publish_measurement(dom.id, mo);
     Measurement ms; ms.kind = MeasurementKind::COMPLETED_BYTES_PER_SEC; ms.value = 60e6;
-    ms.provenance = MeasurementProvenance::REPORTED;
+    ms.provenance = MeasurementProvenance::SYNTHETIC;
     eng.publish_measurement(dom.id, ms);
     eng.recompute_domain(dom.id);
     dump(eng, true);

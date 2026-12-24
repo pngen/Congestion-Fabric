@@ -13,7 +13,9 @@
 namespace congfabric::persist {
 
 inline constexpr char kMagic[8] = {'C', 'O', 'N', 'G', 'F', 'A', 'B', '1'};
-inline constexpr std::uint32_t kVersion = 1;
+// Version 2 appends the fenced workers and sources; version 1 is still read.
+inline constexpr std::uint32_t kVersion = 2;
+inline constexpr std::uint32_t kOldestVersion = 1;
 // Payload is strictly bounded so a hostile length cannot drive huge allocation.
 inline constexpr std::uint64_t kMaxPayloadBytes = 1ULL << 30;  // 1 GiB
 inline constexpr std::uint64_t kMaxStringBytes = 1ULL << 24;   // 16 MiB
@@ -133,6 +135,10 @@ class Reader {
     std::string out(reinterpret_cast<const char*>(p_ + off_), n);
     off_ += static_cast<std::size_t>(n);
     return out;
+  }
+  // Everything must have been consumed: trailing bytes are not ignored.
+  void finish() const {
+    if (off_ != len_) throw CorruptError("trailing bytes");
   }
   // Reads a count that must not exceed the caller-supplied bound.
   std::uint64_t bounded_count(std::uint64_t bound) {

@@ -13,9 +13,9 @@ using namespace congfabric;
 static int g_fails = 0;
 
 static bool check_accounting(const CongestionFabric& eng, const Flow& f) {
-  bool ok = f.accounting_valid();
-  ok = ok && (f.completed_bytes.value() + f.cancelled_bytes.value() <= f.submitted_bytes.value() + 1);
-  return ok;
+  (void)eng;
+  return f.accounting_valid() &&
+         f.completed_bytes.value() + f.cancelled_bytes.value() <= f.submitted_bytes.value();
 }
 
 static void run_property(std::uint32_t seed, std::uint64_t iterations) {
@@ -137,16 +137,17 @@ static void run_property(std::uint32_t seed, std::uint64_t iterations) {
     // Validate invariants over all registered flows.
     for (const EntityRef<Flow>& fl : flows) {
       const Flow* f = eng.flow(fl.id);
-      if (f && !check_accounting(eng, *f)) { overflow = true; std::printf("INVARIANT VIOLATION at iter %llu\n", (unsigned long long)it); return; }
+      if (f && !check_accounting(eng, *f)) { ++g_fails; std::printf("INVARIANT VIOLATION at iter %llu\n", (unsigned long long)it); return; }
     }
   }
-  (void)overflow;
+  if (overflow) { std::printf("PROPERTY: seed %u: a smaller domain was refused\n", seed); ++g_fails; }
   // Persistence round-trip preserves durable history.
-  if (eng.save("build_property.bin")) {
+  if (!eng.save("build_property.bin")) { std::printf("PROPERTY: save failed\n"); ++g_fails; }
+  else {
     CongestionFabric eng2;
     if (!eng2.load("build_property.bin")) { std::printf("PROPERTY: load failed\n"); ++g_fails; }
   }
-  std::printf("PROPERTY seed=%u iterations=%llu OK\n", seed, (unsigned long long)iterations);
+  std::printf("PROPERTY seed=%u iterations=%llu failures=%d\n", seed, (unsigned long long)iterations, g_fails);
 }
 
 int main() {

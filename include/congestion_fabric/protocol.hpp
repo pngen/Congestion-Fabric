@@ -84,6 +84,7 @@ inline std::uint32_t body_crc(std::uint8_t type,
 
 // Encode a frame into a contiguous buffer.
 inline std::vector<std::uint8_t> encode_frame(const Frame& f) {
+  if (f.body.size() > kMaxFrameBody) throw persist::CorruptError("frame body too large");
   persist::Writer w;
   w.raw(kMagic, 4);
   w.u8(kVersion);

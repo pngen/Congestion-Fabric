@@ -36,8 +36,8 @@ struct BackpressureAction {
     return ok;
   }
   bool is_current(const BackpressureGeneration& current) const noexcept {
-    return !current.is_valid() || generation.is_valid() &&
-           current.value() >= generation.value();
+    return !current.is_valid() ||
+           (generation.is_valid() && current.value() >= generation.value());
   }
 };
 

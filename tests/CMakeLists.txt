@@ -20,6 +20,16 @@ add_executable(cf_regression regression.cpp)
 target_link_libraries(cf_regression PRIVATE CongestionFabric::CongestionFabric)
 add_test(NAME cf_regression COMMAND cf_regression)
 
+add_executable(cf_contract contract.cpp)
+target_link_libraries(cf_contract PRIVATE CongestionFabric::CongestionFabric)
+if(WIN32 AND CONGFABRIC_BUILD_TOOLS)
+  # The same contract against the real programs.
+  target_link_libraries(cf_contract PRIVATE ws2_32)
+  target_compile_definitions(cf_contract PRIVATE CF_COORDINATOR_EXE="$<TARGET_FILE:cfcoordinator>"
+                                                 CF_WORKER_EXE="$<TARGET_FILE:cfworker>")
+endif()
+add_test(NAME cf_contract COMMAND cf_contract)
+
 if(WIN32 AND CONGFABRIC_BUILD_TOOLS)
   add_executable(cf_coordinator_session coordinator_session.cpp)
   target_link_libraries(cf_coordinator_session PRIVATE CongestionFabric::CongestionFabric ws2_32)
@@ -44,26 +54,26 @@ find_program(POWERSHELL_EXEC powershell)
 if(POWERSHELL_EXEC AND CONGFABRIC_BUILD_TOOLS)
   add_test(NAME cf_multiprocess
     COMMAND ${POWERSHELL_EXEC} -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_CURRENT_SOURCE_DIR}/multiprocess.ps1
-            -ToolsDir ${CMAKE_BINARY_DIR}/tools -WorkDir ${CMAKE_BINARY_DIR}/mp)
+            -ToolsDir $<TARGET_FILE_DIR:cfcoordinator> -WorkDir ${CMAKE_CURRENT_BINARY_DIR}/mp)
   add_test(NAME cf_coordinator_restart
     COMMAND ${POWERSHELL_EXEC} -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_CURRENT_SOURCE_DIR}/coordinator_restart.ps1
-            -ToolsDir ${CMAKE_BINARY_DIR}/tools -WorkDir ${CMAKE_BINARY_DIR}/restart)
+            -ToolsDir $<TARGET_FILE_DIR:cfcoordinator> -WorkDir ${CMAKE_CURRENT_BINARY_DIR}/restart)
 endif()
 
+if(CONGFABRIC_BUILD_CUDA_PROOFS)
+  add_test(NAME cf_cuda_proof COMMAND cu_proof)
+  set_tests_properties(cf_cuda_proof PROPERTIES RESOURCE_LOCK gpu)
+endif()
 if(CONGFABRIC_BUILD_CUDA_PROOFS AND POWERSHELL_EXEC)
   add_test(NAME cf_cuda_death
     COMMAND ${POWERSHELL_EXEC} -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_CURRENT_SOURCE_DIR}/cuda_death.ps1
-            -CudaDir ${CMAKE_BINARY_DIR}/cuda -WorkDir ${CMAKE_BINARY_DIR}/cudadeath)
+            -CudaDir $<TARGET_FILE_DIR:cu_worker> -WorkDir ${CMAKE_CURRENT_BINARY_DIR}/cudadeath)
+  set_tests_properties(cf_cuda_death PROPERTIES RESOURCE_LOCK gpu)
   if(CONGFABRIC_BUILD_TOOLS)
     add_test(NAME cf_cuda_integrated
       COMMAND ${POWERSHELL_EXEC} -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_CURRENT_SOURCE_DIR}/cuda_integrated.ps1
-              -ToolsDir ${CMAKE_BINARY_DIR}/tools -CudaDir ${CMAKE_BINARY_DIR}/cuda -WorkDir ${CMAKE_BINARY_DIR}/cudaint)
+              -ToolsDir $<TARGET_FILE_DIR:cfcoordinator> -CudaDir $<TARGET_FILE_DIR:cu_worker>
+              -WorkDir ${CMAKE_CURRENT_BINARY_DIR}/cudaint)
+    set_tests_properties(cf_cuda_integrated PROPERTIES RESOURCE_LOCK gpu)
   endif()
-endif()
-
-if(CONGFABRIC_ENABLE_ASAN)
-  foreach(t cf_smoke cf_accounting cf_persistence cf_physical cf_property cf_concurrency cf_adversarial)
-    target_compile_options(${t} PRIVATE /fsanitize=address /Zi)
-    target_link_options(${t} PRIVATE /fsanitize=address)
-  endforeach()
 endif()

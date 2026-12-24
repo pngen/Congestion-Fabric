@@ -6,6 +6,7 @@
 // work, publishes live MEASURED/DERIVED evidence into Congestion Fabric, and
 // queries current congestion.
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -55,11 +56,11 @@ static bool do_cuda_work(const char* tag, std::uint64_t* out_bytes, double* out_
   std::vector<char> host(N, 0);
   double t0 = now_s();
   e = cudaMemcpyAsync(host.data(), d, N, cudaMemcpyDeviceToHost, 0);
-  cudaDeviceSynchronize();
+  if (e == cudaSuccess) e = cudaDeviceSynchronize();
   if (e != cudaSuccess) { std::printf("ERROR: D2H\n"); cudaFree(d); return false; }
   double dt = now_s() - t0;
   if (dt <= 0) dt = 1e-9;
-  bool parity = (host[0] == 'r') && (host[N - 1] == 'r');
+  bool parity = std::all_of(host.begin(), host.end(), [](char c) { return c == 'r'; });
   chk(parity, "CPU parity after real CUDA kernel+transfer");
   if (out_bytes) *out_bytes = N;
   if (out_bps) *out_bps = static_cast<double>(N) / dt;
@@ -174,21 +175,27 @@ static bool do_start(SOCKET s, std::uint64_t fid, std::uint64_t fg) {
   send_frame(s, proto::MessageType::START, b.data());
   proto::Frame f; return recv_frame(s, f) && f.type == proto::MessageType::OK;
 }
-static void publish_load(SOCKET s, std::uint64_t did) {
-  Writer b; b.u64(did);
-  b.u8(static_cast<std::uint8_t>(MeasurementKind::OFFERED_BYTES_PER_SEC)); b.f64(g_offered);
-  b.u8(static_cast<std::uint8_t>(MeasurementProvenance::MEASURED)); b.f64(1.0);
-  send_frame(s, proto::MessageType::PUBLISH_MEASUREMENT, b.data());
-  proto::Frame f; recv_frame(s, f);
-  Writer b2; b2.u64(did);
-  b2.u8(static_cast<std::uint8_t>(MeasurementKind::COMPLETED_BYTES_PER_SEC)); b2.f64(g_serviced);
-  b2.u8(static_cast<std::uint8_t>(MeasurementProvenance::MEASURED)); b2.f64(1.0);
-  send_frame(s, proto::MessageType::PUBLISH_MEASUREMENT, b2.data());
-  proto::Frame f2; recv_frame(s, f2);
-  // DERIVED backlog/queue evidence is not directly exposed by CUDA; the engine
-  // derives queue state from the active flow + offered/serviced gap.
-  std::printf("CUDA_EVIDENCE: domain=%llu offered=%f serviced=%f measured\n",
-              (unsigned long long)did, g_offered, g_serviced);
+static bool publish(SOCKET s, std::uint64_t did, MeasurementKind kind, double value, MeasurementProvenance provenance) {
+  Writer b; b.u64(did); b.u8(static_cast<std::uint8_t>(kind)); b.f64(value);
+  b.u8(static_cast<std::uint8_t>(provenance)); b.f64(1.0);
+  proto::Frame f;
+  return send_frame(s, proto::MessageType::PUBLISH_MEASUREMENT, b.data()) && recv_frame(s, f) &&
+         f.type == proto::MessageType::OK;
+}
+// The loads are factors of the measured transfer rate that set up the scenario,
+// or values given by the caller; neither is a measurement of a load.
+static bool publish_load(SOCKET s, std::uint64_t did, double measured_bps, double offered_factor, double serviced_factor) {
+  const bool offered_given = g_offered > 0, serviced_given = g_serviced > 0;
+  if (!offered_given) g_offered = measured_bps * offered_factor;
+  if (!serviced_given) g_serviced = measured_bps * serviced_factor;
+  const bool ok =
+      publish(s, did, MeasurementKind::OFFERED_BYTES_PER_SEC, g_offered,
+              offered_given ? MeasurementProvenance::REPORTED : MeasurementProvenance::SYNTHETIC) &&
+      publish(s, did, MeasurementKind::COMPLETED_BYTES_PER_SEC, g_serviced,
+              serviced_given ? MeasurementProvenance::REPORTED : MeasurementProvenance::SYNTHETIC);
+  std::printf("CUDA_EVIDENCE: domain=%llu offered=%f serviced=%f accepted=%d (transfer rate measured: %f)\n",
+              (unsigned long long)did, g_offered, g_serviced, ok ? 1 : 0, measured_bps);
+  return ok;
 }
 static int do_query(SOCKET s, std::uint64_t did) {
   Writer b; b.u64(did);
@@ -220,7 +227,7 @@ int main(int argc, char** argv) {
     if (ok) std::printf("CUDA_WORKER_READY mode=%s\n", hold ? "hold" : "revalidate");
     if (hold) { std::printf("CUDA_WORKER_HOLD_MODE\n"); std::fflush(stdout);
       while (true) std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
-    cudaDeviceReset();
+    ok = cudaDeviceReset() == cudaSuccess && ok;
     std::printf("CUDA_WORKER_DONE ok=%d\n", ok ? 1 : 0);
     return ok ? 0 : 1;
   }
@@ -247,10 +254,8 @@ int main(int argc, char** argv) {
         if (!do_declare(s, did, dgen, fid, fg)) { std::printf("CUDA_INTEGRATED FAIL: declare\n"); rc = 1; }
         else if (!flow_op(s, proto::MessageType::ADMIT, fid, fg)) { std::printf("CUDA_INTEGRATED FAIL: admit\n"); rc = 1; }
         else if (!do_start(s, fid, fg)) { std::printf("CUDA_INTEGRATED FAIL: start\n"); rc = 1; }
+        else if (!publish_load(s, did, bps, 1.4, 0.55)) { std::printf("CUDA_INTEGRATED FAIL: publish\n"); rc = 1; }
         else {
-          if (g_offered <= 0) g_offered = bps * 1.4;
-          if (g_serviced <= 0) g_serviced = bps * 0.55;
-          publish_load(s, did);
           do_query(s, did);
           std::printf("CUDA_INTEGRATED ready flow=%llu gen=%llu domain=%llu pid=%lu\n",
                       (unsigned long long)fid, (unsigned long long)fg, (unsigned long long)did,
@@ -268,10 +273,8 @@ int main(int argc, char** argv) {
         if (!do_declare(s, did, dgen, fid, fg)) { std::printf("CUDA_INTEGRATED FAIL: declare\n"); rc = 1; }
         else if (!flow_op(s, proto::MessageType::ADMIT, fid, fg)) { std::printf("CUDA_INTEGRATED FAIL: admit\n"); rc = 1; }
         else if (!do_start(s, fid, fg)) { std::printf("CUDA_INTEGRATED FAIL: start\n"); rc = 1; }
+        else if (!publish_load(s, did, bps, 0.9, 0.8)) { std::printf("CUDA_INTEGRATED FAIL: publish\n"); rc = 1; }
         else {
-          if (g_offered <= 0) g_offered = bps * 0.9;
-          if (g_serviced <= 0) g_serviced = bps * 0.8;
-          publish_load(s, did);
           do_query(s, did);
           std::printf("CUDA_INTEGRATED prime-ready flow=%llu gen=%llu domain=%llu pid=%lu\n",
                       (unsigned long long)fid, (unsigned long long)fg, (unsigned long long)did,
@@ -279,11 +282,14 @@ int main(int argc, char** argv) {
           if (g_stay) { proto::Frame f; while (recv_frame(s, f)) {} }
         }
       }
+    } else {
+      std::printf("CUDA_INTEGRATED FAIL: unknown scenario\n");
+      rc = 2;
     }
   }
   net::close_socket(s);
   net::cleanup();
-  cudaDeviceReset();
+  if (cudaDeviceReset() != cudaSuccess) { std::printf("CUDA_INTEGRATED FAIL: device reset\n"); rc = 1; }
   std::printf("CUDA_INTEGRATED_DONE ok=%d pid=%lu\n", rc == 0 ? 1 : 0, (unsigned long)::GetCurrentProcessId());
   return rc;
 }

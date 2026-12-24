@@ -26,8 +26,9 @@ inline void cleanup() { WSACleanup(); }
 inline SOCKET listen_socket(std::uint16_t port) {
   SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) return INVALID_SOCKET;
+  // Nobody else may bind the port while the coordinator serves it.
   int yes = 1;
-  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes),
+  setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&yes),
              sizeof(yes));
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -43,6 +44,14 @@ inline SOCKET listen_socket(std::uint16_t port) {
     return INVALID_SOCKET;
   }
   return s;
+}
+
+// The port a listening socket is bound to; 0 on failure.
+inline std::uint16_t bound_port(SOCKET s) {
+  sockaddr_in addr{};
+  int len = static_cast<int>(sizeof(addr));
+  if (::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) == SOCKET_ERROR) return 0;
+  return ntohs(addr.sin_port);
 }
 
 inline SOCKET connect_socket(std::uint16_t port) {

@@ -108,6 +108,9 @@ class CongestionFabric {
   bool advance_epoch(CoordinatorEpoch next);          // strict increase only
   bool register_worker(WorkerId w, WorkerBootId boot);
   bool register_source(SourceId s, SourceBootId boot);
+  // Registers a worker and its source together: both or neither. Registering a
+  // newer boot fences the incarnation it replaces.
+  bool register_incarnation(WorkerId w, WorkerBootId boot, SourceId s, SourceBootId sboot);
   // Fence a worker that died. All live flows it exclusively owned become
   // STALE / REVALIDATION_REQUIRED; nothing is auto-completed.
   bool fence_worker(WorkerId w, WorkerBootId dead_boot);
@@ -133,7 +136,13 @@ class CongestionFabric {
                    std::uint64_t cancelled_so_far);
   bool flow_fail(const EntityRef<Flow>& ref, WorkerBootId boot);
   bool advance_flow_generation(const EntityRef<Flow>& ref, FlowGeneration next);
+  // The live owner takes a flow back after its evidence became stale:
+  // STALE -> REVALIDATION_REQUIRED -> VALIDATING, one step per call. A validating
+  // flow is admitted and started again for the bytes that are not settled yet.
   bool revalidate_flow(const EntityRef<Flow>& ref, WorkerBootId boot);
+  // True when the flow is current and belongs to that incarnation of the worker.
+  bool flow_belongs_to(const EntityRef<Flow>& ref, WorkerId w, WorkerBootId boot) const;
+  // The pointer is valid until the flow leaves the bounded history of ended flows.
   const Flow* flow(FlowId id) const;
   std::uint64_t live_flow_count() const;
 
@@ -157,6 +166,10 @@ class CongestionFabric {
                                                  double offered_bps) const;
   FairnessReport evaluate_fairness(CongestionDomainId domain) const;
   BackpressureAction eval_backpressure(CongestionDomainId domain) const;
+  // Bounds admission to the domain by the action until its validity window ends
+  // (0: until it is replaced or lifted by ALLOW). An action of another domain,
+  // another epoch, or a generation that is not newer than the applied one is
+  // refused.
   bool apply_local_shaping(CongestionDomainId domain, const BackpressureAction& action);
   DomainSnapshot snapshot(CongestionDomainId domain) const;
   const CongestionEpisode* current_episode(CongestionDomainId domain) const;

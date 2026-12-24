@@ -8,6 +8,7 @@
 #include "congestion_fabric/fairness.hpp"
 #include "congestion_fabric/types.hpp"
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 
 namespace congfabric {
@@ -101,13 +102,25 @@ struct Flow {
     return owner_boot == boot && source_boot == sboot;
   }
 
-  // completed must never exceed admitted; admitted must never exceed submitted
-  // (per the accounting semantics the engine enforces); inflight relates to
-  // admitted; failed+cancelled remain within expected.
+  // Admitted bytes that are neither completed, failed nor cancelled.
+  std::uint64_t unsettled_bytes() const noexcept {
+    std::uint64_t left = admitted_bytes.value();
+    for (const std::uint64_t n : {completed_bytes.value(), failed_bytes.value(), cancelled_bytes.value()})
+      left = n < left ? left - n : 0;
+    return left;
+  }
+
+  // admitted must never exceed submitted (per the accounting semantics the
+  // engine enforces), and completed, failed, cancelled and in-flight bytes
+  // together never exceed admitted.
   bool accounting_valid() const noexcept {
-    if (completed_bytes.value() > admitted_bytes.value()) return false;
     if (admitted_bytes.value() > submitted_bytes.value()) return false;
-    if (in_flight_bytes.value() > admitted_bytes.value()) return false;
+    std::uint64_t left = admitted_bytes.value();
+    for (const std::uint64_t n : {completed_bytes.value(), failed_bytes.value(),
+                                  cancelled_bytes.value(), in_flight_bytes.value()}) {
+      if (n > left) return false;
+      left -= n;
+    }
     return true;
   }
 };

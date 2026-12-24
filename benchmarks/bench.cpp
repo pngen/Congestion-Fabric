@@ -17,6 +17,10 @@ static double now_s() {
   return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
 }
 
+// A benchmark of operations that failed measures nothing.
+static std::uint64_t failed = 0;
+static void did(bool ok) { failed += ok ? 0u : 1u; }
+
 static void run_scale(std::uint64_t N) {
   std::mt19937 rng(N);
   double t0 = now_s();
@@ -35,7 +39,7 @@ static void run_scale(std::uint64_t N) {
     o.domain = dom;
     o.submitted_bytes = 1000 + (rng() % 100000);
     auto fl = eng.declare_flow(o);
-    eng.admit_flow(fl);
+    did(eng.admit_flow(fl));
     flows.push_back(fl);
   }
   double declare_t = now_s() - t0;
@@ -44,13 +48,13 @@ static void run_scale(std::uint64_t N) {
               (double)(N * 2) / declare_t);
 
   t0 = now_s();
-  for (std::uint64_t i = 0; i < N; ++i) eng.start_flow(flows[i], WorkerBootId(1));
+  for (std::uint64_t i = 0; i < N; ++i) did(eng.start_flow(flows[i], WorkerBootId(1)));
   double start_t = now_s() - t0;
   std::printf("  start=%llu ops in %.3f s (%.0f ops/s)\n", (unsigned long long)N, start_t,
               (double)N / start_t);
 
   t0 = now_s();
-  for (std::uint64_t i = 0; i < N; ++i) eng.flow_progress(flows[i], WorkerBootId(1), 500);
+  for (std::uint64_t i = 0; i < N; ++i) did(eng.flow_progress(flows[i], WorkerBootId(1), 500));
   double prog_t = now_s() - t0;
   std::printf("  progress=%llu ops in %.3f s (%.0f ops/s)\n", (unsigned long long)N, prog_t,
               (double)N / prog_t);
@@ -86,6 +90,8 @@ static void run_scale(std::uint64_t N) {
   double load_t = now_s() - t0;
   std::printf("  persist save=%d in %.3f s, load=%d in %.3f s\n", saved ? 1 : 0, save_t, loaded ? 1 : 0, load_t);
   remove(path);
+  did(saved);
+  did(loaded);
 
   // protocol encode/decode
   t0 = now_s();
@@ -106,6 +112,10 @@ int main() {
   run_scale(1000);
   run_scale(10000);
   run_scale(100000);
+  if (failed != 0) {
+    std::printf("benchmark FAILED: %llu operations failed\n", (unsigned long long)failed);
+    return 1;
+  }
   std::printf("benchmark done\n");
   return 0;
 }

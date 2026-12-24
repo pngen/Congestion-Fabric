@@ -7,10 +7,13 @@
 #include "congestion_fabric/types.hpp"
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -23,6 +26,7 @@ using congfabric::persist::Writer;
 namespace {
 
 std::atomic<bool> g_stop{false};
+std::string g_state;  // the state file; empty when the coordinator keeps none
 
 // Track live client sockets and the listener so shutdown can unblock sessions
 // instead of waiting forever on a join.
@@ -31,13 +35,33 @@ std::vector<SOCKET> g_socks;
 SOCKET g_listener = INVALID_SOCKET;
 
 void reg_sock(SOCKET s) { std::lock_guard<std::mutex> lk(g_sock_mtx); g_socks.push_back(s); }
-void unreg_sock(SOCKET s) {
+// True when the socket was still registered: the caller closes it. A socket
+// that shutdown has closed already is not closed a second time.
+bool unreg_sock(SOCKET s) {
   std::lock_guard<std::mutex> lk(g_sock_mtx);
-  g_socks.erase(std::remove(g_socks.begin(), g_socks.end(), s), g_socks.end());
+  auto it = std::find(g_socks.begin(), g_socks.end(), s);
+  if (it == g_socks.end()) return false;
+  g_socks.erase(it);
+  return true;
 }
-void close_other_socks(SOCKET keep) {
+// Stops accepting and ends every session but the one that asked for it.
+void stop_serving(SOCKET keep) {
   std::lock_guard<std::mutex> lk(g_sock_mtx);
+  g_stop.store(true);
+  if (g_listener != INVALID_SOCKET) net::close_socket(g_listener);
+  g_listener = INVALID_SOCKET;
   for (SOCKET x : g_socks) if (x != keep) net::close_socket(x);
+  g_socks.erase(std::remove_if(g_socks.begin(), g_socks.end(), [&](SOCKET x) { return x != keep; }),
+                g_socks.end());
+}
+
+// Writes the state file, when there is one. Who may act is durable before it is
+// acknowledged, so a restart after a crash does not accept a replaced boot.
+bool persist_state(const CongestionFabric& eng) {
+  if (g_state.empty()) return true;
+  if (eng.save(g_state)) return true;
+  std::fprintf(stderr, "coordinator: cannot write state to %s\n", g_state.c_str());
+  return false;
 }
 
 bool recv_frame(SOCKET s, proto::Frame& out) {
@@ -45,6 +69,7 @@ bool recv_frame(SOCKET s, proto::Frame& out) {
   if (!net::read_exact(s, hdr, proto::kHeaderBytes)) { std::fprintf(stderr, "recv: hdr fail\n"); return false; }
   if (std::memcmp(hdr, proto::kMagic, 4) != 0) { std::fprintf(stderr, "recv: bad magic %02x%02x%02x%02x\n", (unsigned char)hdr[0],(unsigned char)hdr[1],(unsigned char)hdr[2],(unsigned char)hdr[3]); return false; }
   std::uint8_t ver = static_cast<std::uint8_t>(hdr[4]);
+  if (ver != proto::kVersion) { std::fprintf(stderr, "recv: unsupported protocol version %u\n", (unsigned)ver); return false; }
   std::uint8_t type = static_cast<std::uint8_t>(hdr[5]);
   std::uint32_t body_len = 0;
   for (int i = 0; i < 4; ++i) body_len |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(hdr[6 + i])) << (8 * i);
@@ -59,7 +84,7 @@ bool recv_frame(SOCKET s, proto::Frame& out) {
   std::uint32_t expect = proto::body_crc(type, body.data(), body_len);
   if (!proto::validate_crc(type, body.data(), body_len, stored)) {
     std::fprintf(stderr, "recv: crc mismatch type=%u len=%u stored=%08x expect=%08x bytes=", (unsigned)type, (unsigned)body_len, (unsigned)stored, (unsigned)expect);
-    for (int i = 0; i < proto::kHeaderBytes; ++i) std::fprintf(stderr, "%02x", (unsigned char)hdr[i]);
+    for (std::size_t i = 0; i < proto::kHeaderBytes; ++i) std::fprintf(stderr, "%02x", (unsigned char)hdr[i]);
     std::fprintf(stderr, "|");
     for (std::size_t i = 0; i < body.size(); ++i) std::fprintf(stderr, "%02x", body[i]);
     std::fprintf(stderr, "|%02x%02x%02x%02x\n", (unsigned char)crc_buf[0], (unsigned char)crc_buf[1], (unsigned char)crc_buf[2], (unsigned char)crc_buf[3]);
@@ -81,17 +106,37 @@ bool send_frame(SOCKET s, proto::MessageType type, const std::vector<std::uint8_
 void ok(SOCKET s) { send_frame(s, proto::MessageType::OK, {}); }
 void nack(SOCKET s) { send_frame(s, proto::MessageType::NACK, {}); }
 
-std::uint64_t rd_u64(Reader& r) { return r.u64(); }
-std::uint64_t rd_u64_if(Reader& r) { return r.u64(); }
+// What a session may do follows from its registration.
+struct Session {
+  WorkerId worker;           // the incarnation this session registered
+  WorkerBootId boot;
+  bool refused{false};       // its last registration was refused: a replay
 
-void handle(SOCKET s, CongestionFabric& eng, proto::Frame& f, WorkerId& ctx_wid,
-            WorkerBootId& ctx_boot) {
+  // A worker acts for itself only. An unregistered client acts for the
+  // incarnation it names, a refused one for nobody.
+  bool may_act_for(WorkerId w) const { return !refused && (!worker.is_valid() || worker == w); }
+};
+
+bool may_change(const Session& session, const CongestionFabric& eng, const EntityRef<Flow>& ref) {
+  return !session.refused &&
+         (!session.worker.is_valid() || eng.flow_belongs_to(ref, session.worker, session.boot));
+}
+
+EntityRef<Flow> rd_flow_ref(Reader& r) {
+  EntityRef<Flow> ref;
+  ref.id = FlowId(r.u64());
+  ref.generation = FlowGeneration(r.u64());
+  return ref;
+}
+
+void handle(SOCKET s, CongestionFabric& eng, proto::Frame& f, Session& session) {
   try {
     Reader r(f.body);
     switch (f.type) {
       case proto::MessageType::HELLO: {
         std::string name = r.str();
         (void)name;
+        r.finish();
         ok(s);
         break;
       }
@@ -100,17 +145,25 @@ void handle(SOCKET s, CongestionFabric& eng, proto::Frame& f, WorkerId& ctx_wid,
         WorkerBootId b(r.u64());
         SourceId s1(r.u64());
         SourceBootId s2(r.u64());
-        bool a = eng.register_worker(w, b);
-        bool c = eng.register_source(s1, s2);
+        r.finish();
+        // A session speaks for one worker; it cannot turn into another one and
+        // leave the first without anybody who fences it.
+        bool accepted = (!session.worker.is_valid() || session.worker == w) &&
+                        eng.register_incarnation(w, b, s1, s2);
+        if (accepted && !persist_state(eng)) {
+          eng.fence_worker(w, b);
+          accepted = false;
+        }
         // Only an accepted registration binds this session to the incarnation: a
         // rejected one must not fence the live incarnation when it disconnects,
-        // nor publish measurements under its boot.
-        if (a) {
-          ctx_wid = w;
-          ctx_boot = b;
+        // nor act under its boot.
+        if (accepted) {
+          session.worker = w;
+          session.boot = b;
         }
+        session.refused = !accepted;
         Writer body;
-        body.u8(a && c ? 1 : 0);
+        body.u8(accepted ? 1 : 0);
         send_frame(s, proto::MessageType::REGISTER_ACK, body.data());
         break;
       }
@@ -120,8 +173,9 @@ void handle(SOCKET s, CongestionFabric& eng, proto::Frame& f, WorkerId& ctx_wid,
         double tbps = r.f64();
         BandwidthKind ck = static_cast<BandwidthKind>(r.u8());
         double cbps = r.f64();
+        r.finish();
         CapacityProfile cap;
-        cap.set_theoretical(Rate(tbps, tk, MeasurementProvenance::MEASURED));
+        cap.set_theoretical(Rate(tbps, tk, MeasurementProvenance::REPORTED));
         cap.set_configured(Rate(cbps, ck, MeasurementProvenance::REPORTED));
         auto dom = eng.create_domain(kind, cap);
         Writer body;
@@ -150,7 +204,8 @@ void handle(SOCKET s, CongestionFabric& eng, proto::Frame& f, WorkerId& ctx_wid,
         o.burst_allowance_bytes = r.f64();
         o.deadline_ms = r.f64();
         o.provenance = static_cast<MeasurementProvenance>(r.u8());
-        auto fl = eng.declare_flow(o);
+        r.finish();
+        auto fl = session.may_act_for(o.owner_worker) ? eng.declare_flow(o) : EntityRef<Flow>{};
         Writer body;
         body.u8(fl.id.is_valid() ? 1 : 0);
         body.u64(fl.id.value());
@@ -159,53 +214,45 @@ void handle(SOCKET s, CongestionFabric& eng, proto::Frame& f, WorkerId& ctx_wid,
         break;
       }
       case proto::MessageType::ADMIT: {
-        EntityRef<Flow> ref;
-        ref.id = FlowId(r.u64());
-        ref.generation = FlowGeneration(r.u64());
-        bool okres = eng.admit_flow(ref);
-        (void)okres;
-        if (okres) ok(s); else nack(s);
+        const EntityRef<Flow> ref = rd_flow_ref(r);
+        r.finish();
+        if (may_change(session, eng, ref) && eng.admit_flow(ref)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::QUEUE: {
-        EntityRef<Flow> ref;
-        ref.id = FlowId(r.u64());
-        ref.generation = FlowGeneration(r.u64());
-        if (eng.queue_flow(ref)) ok(s); else nack(s);
+        const EntityRef<Flow> ref = rd_flow_ref(r);
+        r.finish();
+        if (may_change(session, eng, ref) && eng.queue_flow(ref)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::START: {
-        EntityRef<Flow> ref;
-        ref.id = FlowId(r.u64());
-        ref.generation = FlowGeneration(r.u64());
+        const EntityRef<Flow> ref = rd_flow_ref(r);
         WorkerBootId b(r.u64());
-        if (eng.start_flow(ref, b)) ok(s); else nack(s);
+        r.finish();
+        if (may_change(session, eng, ref) && eng.start_flow(ref, b)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::PROGRESS: {
-        EntityRef<Flow> ref;
-        ref.id = FlowId(r.u64());
-        ref.generation = FlowGeneration(r.u64());
+        const EntityRef<Flow> ref = rd_flow_ref(r);
         WorkerBootId b(r.u64());
         std::uint64_t delta = r.u64();
-        if (eng.flow_progress(ref, b, delta)) ok(s); else nack(s);
+        r.finish();
+        if (may_change(session, eng, ref) && eng.flow_progress(ref, b, delta)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::COMPLETE: {
-        EntityRef<Flow> ref;
-        ref.id = FlowId(r.u64());
-        ref.generation = FlowGeneration(r.u64());
+        const EntityRef<Flow> ref = rd_flow_ref(r);
         WorkerBootId b(r.u64());
-        if (eng.flow_complete(ref, b)) ok(s); else nack(s);
+        r.finish();
+        if (may_change(session, eng, ref) && eng.flow_complete(ref, b)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::CANCEL: {
-        EntityRef<Flow> ref;
-        ref.id = FlowId(r.u64());
-        ref.generation = FlowGeneration(r.u64());
+        const EntityRef<Flow> ref = rd_flow_ref(r);
         WorkerBootId b(r.u64());
         std::uint64_t cancelled = r.u64();
-        if (eng.flow_cancel(ref, b, cancelled)) ok(s); else nack(s);
+        r.finish();
+        if (may_change(session, eng, ref) && eng.flow_cancel(ref, b, cancelled)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::PUBLISH_MEASUREMENT: {
@@ -215,14 +262,16 @@ void handle(SOCKET s, CongestionFabric& eng, proto::Frame& f, WorkerId& ctx_wid,
         m.value = r.f64();
         m.provenance = static_cast<MeasurementProvenance>(r.u8());
         m.confidence = r.f64();
+        r.finish();
         // Live measurement publication requires an authoritative, registered
         // worker (fresh boot). A stale or unregistered session is rejected.
-        if (!ctx_wid.is_valid()) { nack(s); break; }
-        if (eng.publish_measurement(d, m, ctx_wid, ctx_boot)) ok(s); else nack(s);
+        if (session.refused || !session.worker.is_valid()) { nack(s); break; }
+        if (eng.publish_measurement(d, m, session.worker, session.boot)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::QUERY_CONGESTION: {
         CongestionDomainId d(r.u64());
+        r.finish();
         CongestionAssessment a = eng.recompute_domain(d);
         DomainSnapshot snap = eng.snapshot(d);
         Writer body;
@@ -242,6 +291,7 @@ void handle(SOCKET s, CongestionFabric& eng, proto::Frame& f, WorkerId& ctx_wid,
         std::uint64_t n = r.bounded_count(1024);
         std::vector<CongestionDomainId> path;
         for (std::uint64_t i = 0; i < n; ++i) path.push_back(CongestionDomainId(r.u64()));
+        r.finish();
         BottleneckResult br = eng.identify_bottleneck(path);
         Writer body;
         body.u8(br.domain.id.is_valid() ? 1 : 0);
@@ -254,6 +304,7 @@ void handle(SOCKET s, CongestionFabric& eng, proto::Frame& f, WorkerId& ctx_wid,
       case proto::MessageType::QUERY_RESIDUAL: {
         CongestionDomainId d(r.u64());
         double offered = r.f64();
+        r.finish();
         ResidualCapacityResult res = eng.query_residual_capacity(d, offered);
         Writer body;
         body.u8(res.has_capacity ? 1 : 0);
@@ -268,47 +319,50 @@ void handle(SOCKET s, CongestionFabric& eng, proto::Frame& f, WorkerId& ctx_wid,
         action.intent = static_cast<ActionIntent>(r.u8());
         action.generation = BackpressureGeneration(r.u64());
         action.expected_benefit_bps = r.f64();
-        if (eng.apply_local_shaping(d, action)) ok(s); else nack(s);
+        r.finish();
+        if (!session.refused && eng.apply_local_shaping(d, action)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::FENCE_WORKER: {
         WorkerId w(r.u64());
         WorkerBootId b(r.u64());
-        if (eng.fence_worker(w, b)) ok(s); else nack(s);
+        r.finish();
+        if (session.may_act_for(w) && eng.fence_worker(w, b) && persist_state(eng)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::INVALIDATE_SOURCE: {
         SourceId s1(r.u64());
         SourceBootId s2(r.u64());
-        if (eng.fence_source(s1, s2)) ok(s); else nack(s);
+        r.finish();
+        if (!session.refused && eng.fence_source(s1, s2) && persist_state(eng)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::ADVANCE_GENERATION: {
-        EntityRef<Flow> ref;
-        ref.id = FlowId(r.u64());
-        ref.generation = FlowGeneration(r.u64());
+        const EntityRef<Flow> ref = rd_flow_ref(r);
         FlowGeneration next(r.u64());
-        if (eng.advance_flow_generation(ref, next)) ok(s); else nack(s);
+        r.finish();
+        if (may_change(session, eng, ref) && eng.advance_flow_generation(ref, next)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::REVALIDATE: {
-        EntityRef<Flow> ref;
-        ref.id = FlowId(r.u64());
-        ref.generation = FlowGeneration(r.u64());
+        const EntityRef<Flow> ref = rd_flow_ref(r);
         WorkerBootId b(r.u64());
-        if (eng.revalidate_flow(ref, b)) ok(s); else nack(s);
+        r.finish();
+        if (may_change(session, eng, ref) && eng.revalidate_flow(ref, b)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::SAVE: {
         std::string path = r.str();
-        if (eng.save(path)) ok(s); else nack(s);
+        r.finish();
+        // Clients ask for the state file to be written; they never choose which
+        // file of this machine is overwritten.
+        if (!g_state.empty() && (path.empty() || path == g_state) && persist_state(eng)) ok(s); else nack(s);
         break;
       }
       case proto::MessageType::SHUTDOWN: {
+        r.finish();
         ok(s);
-        g_stop.store(true);
-        net::close_socket(g_listener);
-        close_other_socks(s);
+        stop_serving(s);
         break;
       }
       default:
@@ -320,69 +374,106 @@ void handle(SOCKET s, CongestionFabric& eng, proto::Frame& f, WorkerId& ctx_wid,
   }
 }
 
-void session(SOCKET s, CongestionFabric& eng) {
+void serve(SOCKET s, CongestionFabric& eng, std::atomic<bool>& done) {
   reg_sock(s);
-  WorkerId wid;
-  WorkerBootId boot;
+  Session session;
   proto::Frame f;
   while (!g_stop.load() && recv_frame(s, f)) {
-    handle(s, eng, f, wid, boot);
+    handle(s, eng, f, session);
   }
   // Real worker death: the peer's socket dropped. Fence the worker so its
-  // exclusive flow evidence becomes STALE and no completion is invented.
-  if (wid.is_valid()) {
-    eng.fence_worker(wid, boot);
+  // exclusive flow evidence becomes STALE and no completion is invented. A newer
+  // incarnation that has registered meanwhile is not affected.
+  if (session.worker.is_valid() && eng.fence_worker(session.worker, session.boot)) {
+    persist_state(eng);
     std::fprintf(stderr, "coordinator: worker %llu boot %llu disconnected; fenced\n",
-                 (unsigned long long)wid.value(), (unsigned long long)boot.value());
+                 (unsigned long long)session.worker.value(), (unsigned long long)session.boot.value());
   }
-  unreg_sock(s);
-  net::close_socket(s);
+  if (unreg_sock(s)) net::close_socket(s);
+  done.store(true);
+}
+
+struct Client {
+  std::atomic<bool> done{false};
+  std::thread thread;
+};
+
+bool parse_port(const char* text, std::uint16_t& port) {
+  const char* end = text + std::strlen(text);
+  const auto [stop, error] = std::from_chars(text, end, port);
+  return error == std::errc() && stop == end && text != end;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   std::uint16_t port = 0;
-  std::string state;
+  bool have_port = false;
+  bool usage_ok = true;
   for (int i = 1; i < argc; ++i) {
-    if (std::string(argv[i]) == "--port" && i + 1 < argc) port = static_cast<std::uint16_t>(std::atoi(argv[++i]));
-    else if (std::string(argv[i]) == "--state" && i + 1 < argc) state = argv[++i];
+    const std::string a = argv[i];
+    if (a == "--port" && i + 1 < argc) usage_ok = (have_port = parse_port(argv[++i], port)) && usage_ok;
+    else if (a == "--state" && i + 1 < argc && argv[i + 1][0] != '\0') g_state = argv[++i];
+    else usage_ok = false;
   }
-  if (port == 0) { std::fprintf(stderr, "usage: cfcoordinator --port P [--state FILE]\n"); return 2; }
+  if (!usage_ok || !have_port) {
+    std::fprintf(stderr, "usage: cfcoordinator --port P [--state FILE]\n"
+                         "       port 0 picks a free port; the port in use is printed\n");
+    return 2;
+  }
   if (!net::init()) { std::fprintf(stderr, "winsock init failed\n"); return 2; }
 
   CongestionFabric eng;
-  if (!state.empty()) {
-    if (eng.load(state)) {
-      std::fprintf(stderr, "coordinator: loaded state from %s (epoch %llu)\n", state.c_str(),
+  if (!g_state.empty()) {
+    std::error_code ec;
+    if (std::filesystem::exists(g_state, ec) || ec) {
+      // A state file that cannot be read is not replaced by an empty one.
+      if (!eng.load(g_state)) {
+        std::fprintf(stderr, "coordinator: cannot load state from %s\n", g_state.c_str());
+        net::cleanup();
+        return 2;
+      }
+      // Decisions made before the restart belong to the epoch that ended.
+      if (!eng.advance_epoch(eng.epoch().next())) {
+        std::fprintf(stderr, "coordinator: no newer epoch is left\n");
+        net::cleanup();
+        return 2;
+      }
+      std::fprintf(stderr, "coordinator: loaded state from %s (epoch %llu)\n", g_state.c_str(),
                    (unsigned long long)eng.epoch().value());
     }
+    if (!persist_state(eng)) { net::cleanup(); return 2; }
   }
 
   SOCKET listener = net::listen_socket(port);
   if (listener == INVALID_SOCKET) { std::fprintf(stderr, "listen failed on %u\n", port); net::cleanup(); return 2; }
   g_listener = listener;
-  std::fprintf(stderr, "coordinator: listening on 127.0.0.1:%u\n", port);
+  std::fprintf(stderr, "coordinator: listening on 127.0.0.1:%u\n", net::bound_port(listener));
 
-  std::vector<std::thread> threads;
+  std::list<Client> clients;
   while (!g_stop.load()) {
     SOCKET c = ::accept(listener, nullptr, nullptr);
+    clients.remove_if([](Client& old) {
+      if (!old.done.load()) return false;
+      old.thread.join();
+      return true;
+    });
     if (c == INVALID_SOCKET) {
       if (g_stop.load()) break;
+      if (WSAGetLastError() == WSAECONNRESET) continue;  // that client gave up
       std::fprintf(stderr, "accept failed\n");
-      continue;
+      stop_serving(INVALID_SOCKET);
+      break;
     }
     std::fprintf(stderr, "coordinator: connection accepted\n");
-    threads.emplace_back(session, c, std::ref(eng));
+    Client& client = clients.emplace_back();
+    client.thread = std::thread(serve, c, std::ref(eng), std::ref(client.done));
   }
-  net::close_socket(listener);
-  g_listener = INVALID_SOCKET;
-  for (auto& t : threads) if (t.joinable()) t.join();
+  for (Client& client : clients) client.thread.join();
 
-  if (!state.empty()) {
-    eng.save(state);
-  }
+  const bool saved = persist_state(eng);
   std::fprintf(stderr, "coordinator: shutting down\n");
+  if (!saved) { net::cleanup(); return 1; }
   net::cleanup();
   return 0;
 }

@@ -14,6 +14,21 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# The whole build is instrumented or none of it: the library and the programs
+# that link it must agree about it.
+if(CONGFABRIC_ENABLE_ASAN)
+  if(MSVC)
+    add_compile_options(/fsanitize=address /Zi)
+    add_link_options(/INCREMENTAL:NO)
+  else()
+    add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address)
+  endif()
+endif()
+
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+
 add_library(congestion_fabric STATIC
   src/engine.cpp
 )
@@ -24,19 +39,18 @@ target_include_directories(congestion_fabric
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>)
 target_compile_features(congestion_fabric PUBLIC cxx_std_20)
+target_link_libraries(congestion_fabric PUBLIC Threads::Threads)
 
 if(MSVC)
   target_compile_options(congestion_fabric PRIVATE /W4 /WX /MP)
-  if(CONGFABRIC_ENABLE_ASAN)
-    target_compile_options(congestion_fabric PRIVATE /fsanitize=address /Zi)
-    target_link_options(congestion_fabric PRIVATE /fsanitize=address)
-  endif()
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(congestion_fabric PRIVATE -Wall -Wextra -Wpedantic -Werror)
-  if(CONGFABRIC_ENABLE_ASAN)
-    target_compile_options(congestion_fabric PRIVATE -fsanitize=address -fno-omit-frame-pointer)
-    target_link_options(congestion_fabric PRIVATE -fsanitize=address)
-  endif()
+endif()
+
+# nvcc's host objects cannot be instrumented, so the proofs are left out then.
+if(CONGFABRIC_BUILD_CUDA_PROOFS AND CONGFABRIC_ENABLE_ASAN)
+  message(STATUS "AddressSanitizer build: the CUDA proofs are not built")
+  set(CONGFABRIC_BUILD_CUDA_PROOFS OFF)
 endif()
 
 if(CONGFABRIC_BUILD_TESTS)
